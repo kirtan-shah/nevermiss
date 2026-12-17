@@ -24,7 +24,7 @@ final class CalendarSyncManager {
     @ObservationIgnored private let eventKitService = EventKitService.shared
     @ObservationIgnored private let settings = SettingsManager.shared
 
-    @ObservationIgnored private var modelContext: ModelContext?
+    @ObservationIgnored private var store: CalendarStore?
     @ObservationIgnored private var syncTimer: Timer?
     @ObservationIgnored private var cancellables = Set<AnyCancellable>()
     @ObservationIgnored private var pendingForcedSync = false
@@ -55,8 +55,8 @@ final class CalendarSyncManager {
 
     // MARK: - Actions/Methods
 
-    func configure(with context: ModelContext) {
-        self.modelContext = context
+    func configure(with container: ModelContainer) {
+        store = CalendarStore(container: container)
     }
 
     func startPeriodicSync() {
@@ -171,13 +171,18 @@ final class CalendarSyncManager {
         // A source or individual Google calendar may have saved valid changes before
         // another source failed. Always refresh the in-memory list and scheduler once
         // both tasks settle so moved meetings do not retain stale alert timers.
-        refreshUpcomingEvents()
-        MeetingScheduler.shared.rescheduleAlerts(for: upcomingEvents)
+        do {
+            try refreshUpcomingEvents()
+            if sourceErrors.isEmpty {
+                try cleanOldEvents()
+            }
+        } catch {
+            sourceErrors.append(error)
+        }
 
         if sourceErrors.isEmpty {
             lastSyncDate = now
             settings.lastSyncDate = now
-            cleanOldEvents()
             return
         }
 
@@ -235,8 +240,11 @@ final class CalendarSyncManager {
         // Temporary credential loss keeps cached meetings; an explicit disconnect,
         // which removes the saved account identity, stops them.
         if !GoogleAuthService.shared.isAuthenticated {
-            refreshUpcomingEvents()
-            MeetingScheduler.shared.rescheduleAlerts(for: upcomingEvents)
+            do {
+                try refreshUpcomingEvents()
+            } catch {
+                syncError = error
+            }
         }
 
         // Auto-select primary calendars if none selected
@@ -250,8 +258,8 @@ final class CalendarSyncManager {
         }
     }
 
-    func getUpcomingEvents(within hours: Int = 24) -> [CalendarEvent] {
-        guard let context = modelContext else { return [] }
+    func getUpcomingEvents(within hours: Int = 24) throws -> [CalendarEvent] {
+        guard let store else { return [] }
 
         let now = Date()
         let endDate = Calendar.current.date(byAdding: .hour, value: hours, to: now)!
@@ -267,7 +275,7 @@ final class CalendarSyncManager {
             sortBy: [SortDescriptor(\.startDate)]
         )
 
-        let events = (try? context.fetch(descriptor)) ?? []
+        let events = try store.context.fetch(descriptor)
         let includeGoogleEvents = Self.shouldIncludeCachedGoogleEvents(
             isAuthenticated: GoogleAuthService.shared.isAuthenticated,
             hasSavedAccount: settings.googleAccount != nil
@@ -340,56 +348,47 @@ final class CalendarSyncManager {
             }
             return
         }
-        guard let context = modelContext else { return }
+        guard let store else { return }
 
         let selectedGoogleCalendarIds = try await selectedGoogleCalendarIdsForSync()
         var firstSyncError: Error?
 
         for calendarId in selectedGoogleCalendarIds {
             do {
-                // Get sync metadata
-                let metadata = fetchOrCreateSyncMetadata(for: calendarId, source: .google, context: context)
-
-                let (events, newSyncToken): ([GoogleEvent], String?)
-
-                if let existingSyncToken = metadata.syncToken {
-                    // Try incremental sync
-                    do {
-                        (events, newSyncToken) = try await googleCalendarService.fetchAllEvents(
-                            calendarId: calendarId,
-                            timeMin: timeMin,
-                            timeMax: timeMax,
-                            syncToken: existingSyncToken
-                        )
-                        metadata.lastIncrementalSync = Date()
-                    } catch GoogleCalendarService.CalendarAPIError.syncTokenExpired {
-                        // Token expired, do full sync
-                        (events, newSyncToken) = try await performGoogleFullSync(
-                            calendarId: calendarId,
-                            timeMin: timeMin,
-                            timeMax: timeMax,
-                            context: context
-                        )
-                        metadata.lastFullSync = Date()
-                    }
-                } else {
-                    // Full sync
-                    (events, newSyncToken) = try await performGoogleFullSync(
+                // A failed fetch is not a missing row. Don't stage anything while
+                // awaiting Google, since EventKit can save on the same context.
+                let descriptor = FetchDescriptor<SyncMetadata>(
+                    predicate: #Predicate { $0.calendarId == calendarId }
+                )
+                let existing = try store.context.fetch(descriptor).first
+                var token = existing?.syncToken
+                let result: (events: [GoogleEvent], syncToken: String?)
+                do {
+                    result = try await googleCalendarService.fetchAllEvents(
                         calendarId: calendarId,
                         timeMin: timeMin,
                         timeMax: timeMax,
-                        context: context
+                        syncToken: token
                     )
-                    metadata.lastFullSync = Date()
+                } catch GoogleCalendarService.CalendarAPIError.syncTokenExpired where token != nil {
+                    token = nil
+                    result = try await googleCalendarService.fetchAllEvents(
+                        calendarId: calendarId, timeMin: timeMin, timeMax: timeMax
+                    )
                 }
 
-                // Process events
-                processGoogleEvents(events, calendarId: calendarId, context: context)
-
-                // Update sync token
-                metadata.syncToken = newSyncToken
-
-                try context.save()
+                try store.write { context in
+                    let metadata = existing ?? SyncMetadata(calendarId: calendarId, calendarSource: .google)
+                    if existing == nil { context.insert(metadata) }
+                    if token == nil {
+                        try removeMissingGoogleEvents(result.events, calendarId: calendarId, context: context)
+                        metadata.lastFullSync = Date()
+                    } else {
+                        metadata.lastIncrementalSync = Date()
+                    }
+                    try processGoogleEvents(result.events, calendarId: calendarId, context: context)
+                    metadata.syncToken = result.syncToken
+                }
 
             } catch let tokenError as TokenManager.TokenError {
                 throw tokenError
@@ -409,37 +408,28 @@ final class CalendarSyncManager {
         }
     }
 
-    private func performGoogleFullSync(
+    private func removeMissingGoogleEvents(
+        _ events: [GoogleEvent],
         calendarId: String,
-        timeMin: Date,
-        timeMax: Date,
         context: ModelContext
-    ) async throws -> ([GoogleEvent], String?) {
-        // Fetch first so a network/API failure cannot leave pending deletions that
-        // a later context save accidentally commits.
-        let result = try await googleCalendarService.fetchAllEvents(
-            calendarId: calendarId,
-            timeMin: timeMin,
-            timeMax: timeMax
-        )
-
+    ) throws {
         let descriptor = FetchDescriptor<CalendarEvent>(
             predicate: #Predicate { $0.calendarId == calendarId && $0.calendarSourceRaw == "google" }
         )
-        let existingEvents = (try? context.fetch(descriptor)) ?? []
-        existingEvents.forEach { context.delete($0) }
-
-        return result
+        let incomingIds = Set(events.map { "g_\($0.id)" })
+        for event in try context.fetch(descriptor) where !incomingIds.contains(event.id) {
+            context.delete(event)
+        }
     }
 
-    private func processGoogleEvents(_ events: [GoogleEvent], calendarId: String, context: ModelContext) {
+    private func processGoogleEvents(_ events: [GoogleEvent], calendarId: String, context: ModelContext) throws {
         for googleEvent in events {
             // Check if event already exists
             let eventId = "g_\(googleEvent.id)"
             let descriptor = FetchDescriptor<CalendarEvent>(
                 predicate: #Predicate { $0.id == eventId }
             )
-            let existingEvents = (try? context.fetch(descriptor)) ?? []
+            let existingEvents = try context.fetch(descriptor)
 
             if googleEvent.status == "cancelled" {
                 // Delete cancelled events
@@ -456,7 +446,7 @@ final class CalendarSyncManager {
 
     private func syncEventKitCalendars(timeMin: Date, timeMax: Date) async throws {
         guard eventKitService.isAuthorized else { return }
-        guard let context = modelContext else { return }
+        guard let store else { return }
 
         let selectedEventKitCalendarIds = settings.selectedCalendarIds.filter { id in
             availableCalendars.first { $0.id == id }?.source == .eventKit
@@ -464,19 +454,19 @@ final class CalendarSyncManager {
 
         guard !selectedEventKitCalendarIds.isEmpty else { return }
 
-        do {
-            let events = try eventKitService.fetchCalendarEvents(
-                from: timeMin,
-                to: timeMax,
-                calendarIds: Array(selectedEventKitCalendarIds)
-            )
+        let events = try eventKitService.fetchCalendarEvents(
+            from: timeMin,
+            to: timeMax,
+            calendarIds: Array(selectedEventKitCalendarIds)
+        )
 
+        try store.write { context in
             // Clear existing EventKit events for selected calendars
             for calendarId in selectedEventKitCalendarIds {
                 let descriptor = FetchDescriptor<CalendarEvent>(
                     predicate: #Predicate { $0.calendarId == calendarId && $0.calendarSourceRaw == "eventKit" }
                 )
-                let existingEvents = (try? context.fetch(descriptor)) ?? []
+                let existingEvents = try context.fetch(descriptor)
                 existingEvents.forEach { context.delete($0) }
             }
 
@@ -485,26 +475,7 @@ final class CalendarSyncManager {
                 context.insert(event)
             }
 
-            try context.save()
-
-        } catch {
-            print("Failed to sync EventKit calendars: \(error)")
-            throw error
         }
-    }
-
-    private func fetchOrCreateSyncMetadata(for calendarId: String, source: CalendarSource, context: ModelContext) -> SyncMetadata {
-        let descriptor = FetchDescriptor<SyncMetadata>(
-            predicate: #Predicate { $0.calendarId == calendarId }
-        )
-
-        if let existing = try? context.fetch(descriptor).first {
-            return existing
-        }
-
-        let metadata = SyncMetadata(calendarId: calendarId, calendarSource: source)
-        context.insert(metadata)
-        return metadata
     }
 
     private func createCalendarEvent(from googleEvent: GoogleEvent, calendarId: String) -> CalendarEvent? {
@@ -559,21 +530,22 @@ final class CalendarSyncManager {
             .first { $0.entryPointType == "video" }?.uri ?? googleEvent.hangoutLink
     }
 
-    private func refreshUpcomingEvents() {
-        upcomingEvents = getUpcomingEvents(within: 24)
+    private func refreshUpcomingEvents() throws {
+        // A database error must not cancel all previously scheduled reminders.
+        upcomingEvents = try getUpcomingEvents(within: 24)
+        MeetingScheduler.shared.rescheduleAlerts(for: upcomingEvents)
     }
 
-    private func cleanOldEvents() {
-        guard let context = modelContext else { return }
+    private func cleanOldEvents() throws {
+        guard let store else { return }
 
         let cutoffDate = Calendar.current.date(byAdding: .day, value: -pastDays, to: Date())!
         let descriptor = FetchDescriptor<CalendarEvent>(
             predicate: #Predicate { $0.endDate < cutoffDate }
         )
 
-        if let oldEvents = try? context.fetch(descriptor) {
-            oldEvents.forEach { context.delete($0) }
-            try? context.save()
+        try store.write { context in
+            try context.fetch(descriptor).forEach { context.delete($0) }
         }
     }
 

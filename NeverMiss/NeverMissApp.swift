@@ -29,20 +29,15 @@ struct NeverMissApp: App {
 
     init() {
         do {
-            let schema = Schema([
-                CalendarEvent.self,
-                SyncMetadata.self
-            ])
-            let modelConfiguration = ModelConfiguration(
-                schema: schema,
-                isStoredInMemoryOnly: false
-            )
-            modelContainer = try ModelContainer(
-                for: schema,
-                configurations: [modelConfiguration]
-            )
-
-            CalendarSyncManager.shared.configure(with: modelContainer.mainContext)
+            if ProcessInfo.processInfo.environment["XCTestConfigurationFilePath"] != nil {
+                modelContainer = try ModelContainer(
+                    for: CalendarEvent.self, SyncMetadata.self,
+                    configurations: ModelConfiguration(isStoredInMemoryOnly: true)
+                )
+            } else {
+                modelContainer = try CalendarStore.makeContainer()
+            }
+            CalendarSyncManager.shared.configure(with: modelContainer)
         } catch {
             fatalError("Failed to initialize SwiftData: \(error)")
         }
