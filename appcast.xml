@@ -3,12 +3,12 @@
     <channel>
         <title>NeverMiss</title>
         <item>
-            <title>1.0.7</title>
-            <pubDate>Thu, 06 Aug 2026 02:16:03 +0000</pubDate>
-            <sparkle:version>202608052234</sparkle:version>
-            <sparkle:shortVersionString>1.0.7</sparkle:shortVersionString>
+            <title>1.0.8</title>
+            <pubDate>Fri, 18 Dec 2026 06:53:21 +0000</pubDate>
+            <sparkle:version>202612180649</sparkle:version>
+            <sparkle:shortVersionString>1.0.8</sparkle:shortVersionString>
             <sparkle:minimumSystemVersion>15.0</sparkle:minimumSystemVersion>
-            <enclosure url="https://github.com/kirtan-shah/nevermiss/releases/download/v1.0.7/NeverMiss-1.0.7.dmg" length="11259340" type="application/octet-stream" sparkle:edSignature="m7CorgaSj+vCumOZ9JKp96TDMlI7dlveBP9XFOh6F/5fbsk14yZ4oKlqLXOw+4TpCDfprzrBYYYlKMp/61++Cg=="/>
+            <enclosure url="https://github.com/kirtan-shah/nevermiss/releases/download/v1.0.8/NeverMiss-1.0.8.dmg" length="11270065" type="application/octet-stream" sparkle:edSignature="57oqusUDEw9r9UaTP9yOI4Zs3cR3ncucNKbqKE/vchbBsrSQO+552KCo7c0woUzCpMbVf1pmHHNgbGc4Nr25CA=="/>
         </item>
     </channel>
 </rss>
